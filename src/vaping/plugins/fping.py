@@ -83,23 +83,21 @@ class FPingBase(vaping.plugins.TimedProbe):
                 dedupe.append(each)
         return dedupe
 
-    def parse_verbose(self, line):
-        """
-        parse output from verbose format
+    def detect_fping_version(self):
+        """Detect fping version to determine output format parser"""
+        try:
+            args = [self.config["command"], "-v"]
+            with self.popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as proc:
+                version_out = proc.stdout.read().decode("utf-8")
+                if "fping: Version 5" in version_out:
+                    return 5
+                return 4
+        except Exception as e:
+            logging.error(f"Failed to detect fping version: {e}")
+            return 4  # Default to v4 parser
 
-        **Returns**
-
-        parsed fping result (`dict`)
-
-        - `host`: host name
-        - `cnt`: fpings sent
-        - `loss`
-        - `data`: list of inidivual fping times
-        - `min`: smallest fping time
-        - `max`: biggest fping time
-        - `avg`: average fping time
-        - `last`: last fping time
-        """
+    def parse_fping_v4(self, line):
+        """Parse fping v4 output format"""
         try:
             logging.debug(line)
             (host, pings) = line.split(" : ")
@@ -135,6 +133,77 @@ class FPingBase(vaping.plugins.TimedProbe):
         except Exception as e:
             logging.error(f"failed to get data: {e}")
 
+    def parse_fping_v5(self, line):
+        """Parse fping v5 output format"""
+        try:
+            # Skip lines that don't contain summary data
+            if ": xmt/rcv/%loss" not in line:
+                return None
+
+            host, stats = line.split(" : ")
+            host = host.strip()
+
+            # Parse the statistics
+            if "min/avg/max" in stats:
+                # Format: xmt/rcv/%loss = 2/2/0%, min/avg/max = 12.3/12.5/12.8
+                loss_stats, time_stats = stats.split(", ")
+                xmt = int(loss_stats.split("/")[0].split("=")[1].strip())
+                rcv = int(loss_stats.split("/")[1])
+                loss = float(loss_stats.split("/")[2].strip(" %"))
+                
+                times = time_stats.split("=")[1].strip().split("/")
+                min_time = float(times[0])
+                avg_time = float(times[1])
+                max_time = float(times[2])
+                
+                return {
+                    "host": host,
+                    "cnt": xmt,
+                    "loss": loss / 100.0,
+                    "data": [avg_time],  # Only average available in summary
+                    "min": min_time,
+                    "max": max_time,
+                    "avg": avg_time,
+                    "last": avg_time  # Use avg as last since actual last not available
+                }
+            else:
+                # Format: xmt/rcv/%loss = 2/0/100%
+                xmt = int(stats.split("/")[0].split("=")[1].strip())
+                rcv = int(stats.split("/")[1])
+                loss = float(stats.split("/")[2].strip(" %"))
+                
+                return {
+                    "host": host,
+                    "cnt": xmt,
+                    "loss": loss / 100.0,
+                    "data": []
+                }
+
+        except Exception as e:
+            logging.error(f"failed to get data: {e}")
+            return None
+
+    def parse_verbose(self, line):
+        """
+        Parse fping output, detecting and using appropriate version parser
+
+        Returns parsed fping result (dict) with:
+        - host: host name
+        - cnt: fpings sent
+        - loss: packet loss ratio
+        - data: list of individual fping times
+        - min: smallest fping time (if available)
+        - max: biggest fping time (if available) 
+        - avg: average fping time (if available)
+        - last: last fping time (if available)
+        """
+        if not hasattr(self, '_fping_version'):
+            self._fping_version = self.detect_fping_version()
+
+        if self._fping_version == 5:
+            return self.parse_fping_v5(line)
+        return self.parse_fping_v4(line)
+
     def _run_proc(self):
         args = [
             self.config["command"],
@@ -143,6 +212,12 @@ class FPingBase(vaping.plugins.TimedProbe):
             "-p%d" % self.period,
             "-e",
         ]
+        if not hasattr(self, '_fping_version'):
+            self._fping_version = self.detect_fping_version()
+        
+        # For fping v5 we need to add summary flag
+        if self._fping_version == 5:
+            args.append("-q")  # Quiet mode to only show summary
         args.extend(self.hosts_args())
         data = list()
 
